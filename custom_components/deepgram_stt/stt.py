@@ -5,7 +5,10 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Mapping, Sequence
 import contextlib
+import importlib
 import logging
+import ssl
+import time
 from typing import Any
 
 from deepgram import AsyncDeepgramClient
@@ -25,6 +28,8 @@ from homeassistant.components.stt import (
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.helpers.httpx_client import get_async_client
+from homeassistant.util import ssl as ssl_util
 
 from .const import (
     CONF_API_KEY,
@@ -36,11 +41,11 @@ from .const import (
     DEFAULT_LANGUAGE_HINT,
     DEFAULT_MODEL,
     DEFAULT_SAMPLE_RATE,
-    STREAM_DELAY,
     TRANSCRIPT_TIMEOUT,
 )
 
 _LOGGER = logging.getLogger(__name__)
+_SSL_PATCHED_ATTR = "_ha_ssl_wrapped"
 
 
 def parse_language_hints(value: str | Sequence[str] | None) -> list[str]:
@@ -52,25 +57,78 @@ def parse_language_hints(value: str | Sequence[str] | None) -> list[str]:
     return [str(item).strip() for item in value if str(item).strip()]
 
 
+def _install_nonblocking_ws_ssl(ssl_context: ssl.SSLContext) -> None:
+    """Wrap Deepgram v1 websocket connector so it reuses HA's pre-loaded SSLContext.
+
+    Prevents websockets.legacy.client.connect from calling blocking
+    ssl.create_default_context() on the Home Assistant event loop for every utterance.
+    """
+    v1_mod = importlib.import_module("deepgram.listen.v1.client")
+    orig_connect = getattr(v1_mod, "websockets_client_connect", None)
+    if orig_connect is None or getattr(orig_connect, _SSL_PATCHED_ATTR, False):
+        return
+
+    def _connect_with_ssl(uri: str, *args: Any, **kwargs: Any) -> Any:
+        if uri.startswith("wss://") and "ssl" not in kwargs:
+            kwargs["ssl"] = ssl_context
+        return orig_connect(uri, *args, **kwargs)
+
+    setattr(_connect_with_ssl, _SSL_PATCHED_ATTR, True)
+    v1_mod.websockets_client_connect = _connect_with_ssl
+
+
+def _create_prewarmed_client(
+    api_key: str,
+    httpx_client: Any,
+    ssl_context: ssl.SSLContext,
+) -> AsyncDeepgramClient:
+    """Create and pre-warm AsyncDeepgramClient off the event loop.
+
+    Touching client.listen.v1 here runs deepgram-sdk's lazy imports and
+    importlib.metadata reads in the executor thread instead of during the
+    first voice command.
+    """
+    _install_nonblocking_ws_ssl(ssl_context)
+    client = AsyncDeepgramClient(api_key=api_key, httpx_client=httpx_client)
+    _ = client.listen.v1
+    return client
+
+
 async def async_setup_entry(
     hass: HomeAssistant,
     config_entry: ConfigEntry,
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     """Set up Deepgram STT from config entry."""
-    async_add_entities([DeepgramSTTEntity(config_entry)])
+    api_key = config_entry.data.get(CONF_API_KEY)
+    prewarmed_client: AsyncDeepgramClient | None = None
+    if api_key:
+        httpx_client = get_async_client(hass)
+        ssl_context = ssl_util.get_default_context()
+        prewarmed_client = await hass.async_add_executor_job(
+            _create_prewarmed_client,
+            api_key,
+            httpx_client,
+            ssl_context,
+        )
+    async_add_entities([DeepgramSTTEntity(config_entry, client=prewarmed_client)])
 
 
 class DeepgramSTTEntity(SpeechToTextEntity):
     """Deepgram Speech-to-Text entity."""
 
-    def __init__(self, config_entry: ConfigEntry) -> None:
+    def __init__(
+        self,
+        config_entry: ConfigEntry,
+        client: AsyncDeepgramClient | None = None,
+    ) -> None:
         """Initialize Deepgram STT."""
         self._attr_name = "Deepgram STT"
         self._attr_unique_id = "deepgram_stt"
         raw_options = getattr(config_entry, "options", None)
         options: Mapping[str, Any] = raw_options if isinstance(raw_options, Mapping) else {}
         self._api_key = config_entry.data.get(CONF_API_KEY)
+        self._client = client
         self._model = options.get(CONF_MODEL, config_entry.data.get(CONF_MODEL, DEFAULT_MODEL))
         self._language = options.get(CONF_LANGUAGE, config_entry.data.get(CONF_LANGUAGE, DEFAULT_LANGUAGE))
         raw_language_hint = options.get(
@@ -137,8 +195,8 @@ class DeepgramSTTEntity(SpeechToTextEntity):
             return SpeechResult("", SpeechResultState.ERROR)
 
         try:
-            # Configure Deepgram client
-            client = AsyncDeepgramClient(api_key=self._api_key)
+            # Reuse pre-warmed client when available to avoid cold-start & blocking calls
+            client = self._client if self._client is not None else AsyncDeepgramClient(api_key=self._api_key)
 
             # Storage for transcript across multiple speech segments
             final_transcripts: list[str] = []
@@ -175,17 +233,27 @@ class DeepgramSTTEntity(SpeechToTextEntity):
                     )
                     return
 
-                sentence = alternatives[0].transcript.strip()
+                alt = alternatives[0]
+                sentence = alt.transcript.strip()
 
                 if sentence:
+                    detected_langs = getattr(alt, "languages", None)
                     async with state_lock:
                         if message.is_final:
                             final_transcripts.append(sentence)
                             latest_interim = ""
-                            _LOGGER.debug("Final transcript segment: %s", sentence)
+                            _LOGGER.debug(
+                                "Final transcript segment (languages=%s): %s",
+                                detected_langs,
+                                sentence,
+                            )
                         else:
                             latest_interim = sentence
-                            _LOGGER.debug("Interim transcript: %s", sentence)
+                            _LOGGER.debug(
+                                "Interim transcript (languages=%s): %s",
+                                detected_langs,
+                                sentence,
+                            )
                 else:
                     _LOGGER.debug("Received empty transcript (silence detection)")
 
@@ -210,18 +278,22 @@ class DeepgramSTTEntity(SpeechToTextEntity):
                 "channels": 1,
                 "interim_results": True,
             }
-            if self._language_hints:
-                if self._language == "multi":
+            if self._language == "multi":
+                # Recommended by Deepgram docs for multilingual code-switching streams
+                connect_kwargs["endpointing"] = 100
+                if self._language_hints:
                     connect_kwargs["language_hint"] = self._language_hints
-                else:
-                    _LOGGER.debug(
-                        "Ignoring language_hint=%s because language=%s (only used when language='multi')",
-                        self._language_hints,
-                        self._language,
-                    )
+            elif self._language_hints:
+                _LOGGER.debug(
+                    "Ignoring language_hint=%s because language=%s (only used when language='multi')",
+                    self._language_hints,
+                    self._language,
+                )
 
             # Connect to Deepgram with async context manager
+            connect_started = time.monotonic()
             async with client.listen.v1.connect(**connect_kwargs) as dg_connection:
+                connect_ms = (time.monotonic() - connect_started) * 1000
                 # Register event handlers
                 dg_connection.on(EventType.MESSAGE, on_message)
                 dg_connection.on(EventType.CLOSE, on_close)
@@ -229,9 +301,9 @@ class DeepgramSTTEntity(SpeechToTextEntity):
 
                 # Start listening for messages in background
                 listen_task = asyncio.create_task(dg_connection.start_listening())
-                _LOGGER.debug("Deepgram connection started, listening task created")
+                _LOGGER.debug("Deepgram connection opened in %.0f ms, listening task created", connect_ms)
 
-                # Stream audio data
+                # Stream live audio chunks immediately without artificial sleep
                 try:
                     chunk_count = 0
                     total_bytes = 0
@@ -240,7 +312,6 @@ class DeepgramSTTEntity(SpeechToTextEntity):
                         total_bytes += chunk_size
                         chunk_count += 1
                         await dg_connection.send_media(chunk)
-                        await asyncio.sleep(STREAM_DELAY)
 
                     _LOGGER.debug("Audio streaming complete: %d chunks, %d bytes total", chunk_count, total_bytes)
 

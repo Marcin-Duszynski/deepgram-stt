@@ -285,11 +285,18 @@ class TestDeepgramSTTIntegrationSetup:
 
     @pytest.mark.asyncio
     async def test_platform_setup_entry(self, mock_hass, mock_config_entry):
-        """Test STT platform setup from config entry."""
+        """Test STT platform setup pre-warms client in executor."""
         mock_add_entities = MagicMock()
+        mock_client = MagicMock()
+        mock_hass.async_add_executor_job = AsyncMock(return_value=mock_client)
 
-        await async_setup_platform_entry(mock_hass, mock_config_entry, mock_add_entities)
+        with (
+            patch("custom_components.deepgram_stt.stt.get_async_client", return_value=MagicMock()),
+            patch("custom_components.deepgram_stt.stt.ssl_util.get_default_context", return_value=MagicMock()),
+        ):
+            await async_setup_platform_entry(mock_hass, mock_config_entry, mock_add_entities)
 
+        mock_hass.async_add_executor_job.assert_awaited_once()
         mock_add_entities.assert_called_once()
         entities = mock_add_entities.call_args[0][0]
         assert len(entities) == 1
@@ -557,6 +564,7 @@ class TestDeepgramSTTImprovements:
         assert res.result == SpeechResultState.SUCCESS
         assert v1_multi.connect.call_args.kwargs["language"] == "multi"
         assert v1_multi.connect.call_args.kwargs["language_hint"] == ["pl", "en"]
+        assert v1_multi.connect.call_args.kwargs["endpointing"] == 100
 
         # Case 2: language='pl' + hints -> language_hint omitted
         entry_single = MagicMock(
