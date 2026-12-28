@@ -13,6 +13,7 @@ from typing import Any
 
 from deepgram import AsyncDeepgramClient
 from deepgram.core.events import EventType
+from deepgram.environment import DeepgramClientEnvironment
 
 from homeassistant.components.stt import (
     AudioBitRates,
@@ -33,14 +34,19 @@ from homeassistant.util import ssl as ssl_util
 
 from .const import (
     CONF_API_KEY,
+    CONF_ENDPOINT,
+    CONF_KEYTERM,
     CONF_LANGUAGE,
     CONF_LANGUAGE_HINT,
     CONF_MODEL,
     DEFAULT_ENCODING,
+    DEFAULT_ENDPOINT,
+    DEFAULT_KEYTERM,
     DEFAULT_LANGUAGE,
     DEFAULT_LANGUAGE_HINT,
     DEFAULT_MODEL,
     DEFAULT_SAMPLE_RATE,
+    ENDPOINT_EU,
     TRANSCRIPT_TIMEOUT,
 )
 
@@ -48,13 +54,30 @@ _LOGGER = logging.getLogger(__name__)
 _SSL_PATCHED_ATTR = "_ha_ssl_wrapped"
 
 
-def parse_language_hints(value: str | Sequence[str] | None) -> list[str]:
-    """Parse language hints from a comma-separated string or sequence of strings."""
+def parse_comma_list(value: str | Sequence[str] | None) -> list[str]:
+    """Parse a comma-separated string or sequence into a list of stripped items."""
     if not value:
         return []
     if isinstance(value, str):
         return [item.strip() for item in value.split(",") if item.strip()]
     return [str(item).strip() for item in value if str(item).strip()]
+
+
+def parse_language_hints(value: str | Sequence[str] | None) -> list[str]:
+    """Parse language hints from a comma-separated string or sequence of strings."""
+    return parse_comma_list(value)
+
+
+def build_deepgram_environment(endpoint: str | None) -> DeepgramClientEnvironment:
+    """Build DeepgramClientEnvironment for global or EU regional endpoint."""
+    if endpoint == ENDPOINT_EU:
+        return DeepgramClientEnvironment(
+            base="https://api.eu.deepgram.com",
+            production="wss://api.eu.deepgram.com",
+            agent="wss://agent.deepgram.com",
+            agent_rest="https://api.eu.deepgram.com",
+        )
+    return DeepgramClientEnvironment.PRODUCTION
 
 
 def _install_nonblocking_ws_ssl(ssl_context: ssl.SSLContext) -> None:
@@ -81,16 +104,22 @@ def _create_prewarmed_client(
     api_key: str,
     httpx_client: Any,
     ssl_context: ssl.SSLContext,
+    endpoint: str = DEFAULT_ENDPOINT,
 ) -> AsyncDeepgramClient:
     """Create and pre-warm AsyncDeepgramClient off the event loop.
 
-    Touching client.listen.v1 here runs deepgram-sdk's lazy imports and
-    importlib.metadata reads in the executor thread instead of during the
-    first voice command.
+    Touching client.listen.v1 and caching static SDK headers here runs
+    deepgram-sdk's lazy imports and importlib.metadata reads in the executor
+    thread instead of blocking Home Assistant's event loop on voice commands.
     """
     _install_nonblocking_ws_ssl(ssl_context)
-    client = AsyncDeepgramClient(api_key=api_key, httpx_client=httpx_client)
+    environment = build_deepgram_environment(endpoint)
+    client = AsyncDeepgramClient(api_key=api_key, httpx_client=httpx_client, environment=environment)
     _ = client.listen.v1
+    wrapper = getattr(client, "_client_wrapper", None)
+    if wrapper is not None and callable(getattr(wrapper, "get_headers", None)):
+        cached_headers = dict(wrapper.get_headers())
+        wrapper.get_headers = lambda: dict(cached_headers)
     return client
 
 
@@ -101,6 +130,9 @@ async def async_setup_entry(
 ) -> None:
     """Set up Deepgram STT from config entry."""
     api_key = config_entry.data.get(CONF_API_KEY)
+    raw_options = getattr(config_entry, "options", None)
+    options: Mapping[str, Any] = raw_options if isinstance(raw_options, Mapping) else {}
+    endpoint = options.get(CONF_ENDPOINT, config_entry.data.get(CONF_ENDPOINT, DEFAULT_ENDPOINT))
     prewarmed_client: AsyncDeepgramClient | None = None
     if api_key:
         httpx_client = get_async_client(hass)
@@ -110,6 +142,7 @@ async def async_setup_entry(
             api_key,
             httpx_client,
             ssl_context,
+            endpoint,
         )
     async_add_entities([DeepgramSTTEntity(config_entry, client=prewarmed_client)])
 
@@ -134,7 +167,10 @@ class DeepgramSTTEntity(SpeechToTextEntity):
         raw_language_hint = options.get(
             CONF_LANGUAGE_HINT, config_entry.data.get(CONF_LANGUAGE_HINT, DEFAULT_LANGUAGE_HINT)
         )
-        self._language_hints = parse_language_hints(raw_language_hint)
+        self._language_hints = parse_comma_list(raw_language_hint)
+        raw_keyterm = options.get(CONF_KEYTERM, config_entry.data.get(CONF_KEYTERM, DEFAULT_KEYTERM))
+        self._keyterms = parse_comma_list(raw_keyterm)
+        self._endpoint = options.get(CONF_ENDPOINT, config_entry.data.get(CONF_ENDPOINT, DEFAULT_ENDPOINT))
         self.config_entry = config_entry
         self._attr_device_info = None  # No physical device for cloud API
 
@@ -157,6 +193,16 @@ class DeepgramSTTEntity(SpeechToTextEntity):
     def language_hints(self) -> list[str]:
         """Return configured multilingual language hints."""
         return self._language_hints
+
+    @property
+    def keyterms(self) -> list[str]:
+        """Return configured Nova-3 keyterms."""
+        return self._keyterms
+
+    @property
+    def endpoint(self) -> str:
+        """Return configured regional endpoint ('global' or 'eu')."""
+        return self._endpoint
 
     @property
     def supported_languages(self) -> list[str]:
@@ -279,8 +325,6 @@ class DeepgramSTTEntity(SpeechToTextEntity):
                 "interim_results": True,
             }
             if self._language == "multi":
-                # Recommended by Deepgram docs for multilingual code-switching streams
-                connect_kwargs["endpointing"] = 100
                 if self._language_hints:
                     connect_kwargs["language_hint"] = self._language_hints
             elif self._language_hints:
@@ -289,6 +333,8 @@ class DeepgramSTTEntity(SpeechToTextEntity):
                     self._language_hints,
                     self._language,
                 )
+            if self._keyterms:
+                connect_kwargs["keyterm"] = self._keyterms
 
             # Connect to Deepgram with async context manager
             connect_started = time.monotonic()
@@ -301,7 +347,11 @@ class DeepgramSTTEntity(SpeechToTextEntity):
 
                 # Start listening for messages in background
                 listen_task = asyncio.create_task(dg_connection.start_listening())
-                _LOGGER.debug("Deepgram connection opened in %.0f ms, listening task created", connect_ms)
+                _LOGGER.debug(
+                    "Deepgram connection (%s) opened in %.0f ms, listening task created",
+                    self._endpoint,
+                    connect_ms,
+                )
 
                 # Stream live audio chunks immediately without artificial sleep
                 try:

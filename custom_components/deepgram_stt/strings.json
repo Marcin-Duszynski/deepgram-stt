@@ -9,7 +9,9 @@
           "api_key": "API Key",
           "model": "Model",
           "language": "Language",
-          "language_hint": "Language hints (comma-separated, e.g. pl, en; used when Language is 'multi')"
+          "language_hint": "Language hints (comma-separated, e.g. pl, en; used when Language is 'multi')",
+          "keyterm": "Keyterms (comma-separated words/phrases to boost on Nova-3)",
+          "endpoint": "API Endpoint (global or eu)"
         }
       }
     },
@@ -25,11 +27,13 @@
     "step": {
       "init": {
         "title": "Configure Deepgram STT Options",
-        "description": "Update Deepgram model, language, and multilingual language hints",
+        "description": "Update Deepgram model, language, keyterms, and regional endpoint",
         "data": {
           "model": "Model",
           "language": "Language",
-          "language_hint": "Language hints (comma-separated, e.g. pl, en; used when Language is 'multi')"
+          "language_hint": "Language hints (comma-separated, e.g. pl, en; used when Language is 'multi')",
+          "keyterm": "Keyterms (comma-separated words/phrases to boost on Nova-3)",
+          "endpoint": "API Endpoint (global or eu)"
         }
       }
     }

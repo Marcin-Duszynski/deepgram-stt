@@ -14,15 +14,20 @@ import pytest
 
 from custom_components.deepgram_stt.config_flow import ConfigFlow, OptionsFlowHandler, normalize_language_hint
 from custom_components.deepgram_stt.const import (
+    CONF_ENDPOINT,
+    CONF_KEYTERM,
     CONF_LANGUAGE,
     CONF_LANGUAGE_HINT,
     CONF_MODEL,
+    DEFAULT_ENDPOINT,
     DEFAULT_LANGUAGE,
     DEFAULT_MODEL,
+    ENDPOINT_EU,
 )
 from custom_components.deepgram_stt.stt import (
     DeepgramSTTEntity,
     async_setup_entry as async_setup_platform_entry,
+    build_deepgram_environment,
     parse_language_hints,
 )
 from homeassistant.components.stt import (
@@ -511,6 +516,8 @@ class TestDeepgramSTTImprovements:
                     CONF_MODEL: "nova-3",
                     CONF_LANGUAGE: "multi",
                     CONF_LANGUAGE_HINT: "pl, en",
+                    CONF_KEYTERM: " YouTube Music , peanut butter ",
+                    CONF_ENDPOINT: ENDPOINT_EU,
                 }
             )
 
@@ -519,6 +526,8 @@ class TestDeepgramSTTImprovements:
             CONF_MODEL: "nova-3",
             CONF_LANGUAGE: "multi",
             CONF_LANGUAGE_HINT: "pl, en",
+            CONF_KEYTERM: "YouTube Music, peanut butter",
+            CONF_ENDPOINT: ENDPOINT_EU,
         }
 
     @pytest.mark.asyncio
@@ -564,7 +573,7 @@ class TestDeepgramSTTImprovements:
         assert res.result == SpeechResultState.SUCCESS
         assert v1_multi.connect.call_args.kwargs["language"] == "multi"
         assert v1_multi.connect.call_args.kwargs["language_hint"] == ["pl", "en"]
-        assert v1_multi.connect.call_args.kwargs["endpointing"] == 100
+        assert "endpointing" not in v1_multi.connect.call_args.kwargs
 
         # Case 2: language='pl' + hints -> language_hint omitted
         entry_single = MagicMock(
@@ -662,3 +671,59 @@ class TestDeepgramSTTImprovements:
 
         assert result.result == SpeechResultState.SUCCESS
         assert result.text == "Dodaj mleko i masło"
+
+    def test_build_deepgram_environment_eu_and_global(self):
+        """Test EU and global endpoint environment selection."""
+        eu_env = build_deepgram_environment(ENDPOINT_EU)
+        assert eu_env.production == "wss://api.eu.deepgram.com"
+        assert eu_env.base == "https://api.eu.deepgram.com"
+
+        global_env = build_deepgram_environment(DEFAULT_ENDPOINT)
+        assert global_env.production == "wss://api.deepgram.com"
+
+    @pytest.mark.asyncio
+    async def test_keyterms_passed_to_connect(self):
+        """Test configured keyterms are passed to Deepgram connect."""
+        metadata = SpeechMetadata(
+            language="pl",
+            format=AudioFormats.WAV,
+            codec=AudioCodecs.PCM,
+            bit_rate=AudioBitRates.BITRATE_16,
+            sample_rate=AudioSampleRates.SAMPLERATE_16000,
+            channel=AudioChannels.CHANNEL_MONO,
+        )
+
+        async def send_final(handlers, _msg):
+            await handlers["MESSAGE"](_make_transcript_message("dodaj peanut butter", is_final=True))
+            await handlers["MESSAGE"](SimpleNamespace(type="Metadata"))
+
+        async def audio_stream():
+            yield b"chunk"
+
+        entry = MagicMock(
+            data={
+                CONF_API_KEY: "test_api_key_12345",
+                CONF_MODEL: "nova-3",
+                CONF_LANGUAGE: "pl",
+            },
+            options={
+                CONF_KEYTERM: "włącz, wyłącz, YouTube Music, peanut butter",
+                CONF_ENDPOINT: ENDPOINT_EU,
+            },
+        )
+        mock_client, mock_v1, _ = _make_mock_deepgram_client(send_final)
+
+        with (
+            patch("custom_components.deepgram_stt.stt.AsyncDeepgramClient", return_value=mock_client),
+            patch("custom_components.deepgram_stt.stt.EventType") as mock_event_type,
+        ):
+            mock_event_type.MESSAGE = "MESSAGE"
+            mock_event_type.CLOSE = "CLOSE"
+            mock_event_type.ERROR = "ERROR"
+            entity = DeepgramSTTEntity(entry)
+            assert entity.endpoint == ENDPOINT_EU
+            assert entity.keyterms == ["włącz", "wyłącz", "YouTube Music", "peanut butter"]
+            res = await entity.async_process_audio_stream(metadata, audio_stream())
+
+        assert res.result == SpeechResultState.SUCCESS
+        assert mock_v1.connect.call_args.kwargs["keyterm"] == ["włącz", "wyłącz", "YouTube Music", "peanut butter"]

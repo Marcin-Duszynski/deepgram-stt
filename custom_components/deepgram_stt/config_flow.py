@@ -15,16 +15,24 @@ from homeassistant.exceptions import HomeAssistantError
 
 from .const import (
     CONF_API_KEY,
+    CONF_ENDPOINT,
+    CONF_KEYTERM,
     CONF_LANGUAGE,
     CONF_LANGUAGE_HINT,
     CONF_MODEL,
+    DEFAULT_ENDPOINT,
+    DEFAULT_KEYTERM,
     DEFAULT_LANGUAGE,
     DEFAULT_LANGUAGE_HINT,
     DEFAULT_MODEL,
     DOMAIN,
+    ENDPOINT_EU,
+    ENDPOINT_GLOBAL,
 )
 
 _LOGGER = logging.getLogger(__name__)
+
+ENDPOINT_OPTIONS = [ENDPOINT_GLOBAL, ENDPOINT_EU]
 
 STEP_USER_DATA_SCHEMA = vol.Schema(
     {
@@ -32,12 +40,14 @@ STEP_USER_DATA_SCHEMA = vol.Schema(
         vol.Optional(CONF_MODEL, default=DEFAULT_MODEL): str,
         vol.Optional(CONF_LANGUAGE, default=DEFAULT_LANGUAGE): str,
         vol.Optional(CONF_LANGUAGE_HINT, default=DEFAULT_LANGUAGE_HINT): str,
+        vol.Optional(CONF_KEYTERM, default=DEFAULT_KEYTERM): str,
+        vol.Optional(CONF_ENDPOINT, default=DEFAULT_ENDPOINT): vol.In(ENDPOINT_OPTIONS),
     }
 )
 
 
-def normalize_language_hint(value: str | Sequence[str] | None) -> str:
-    """Normalize comma-separated or list language hints into a clean string."""
+def normalize_comma_list(value: str | Sequence[str] | None) -> str:
+    """Normalize a comma-separated string or sequence into a clean string."""
     if not value:
         return ""
     if isinstance(value, str):
@@ -45,6 +55,11 @@ def normalize_language_hint(value: str | Sequence[str] | None) -> str:
     else:
         items = [str(part).strip() for part in value if str(part).strip()]
     return ", ".join(items)
+
+
+def normalize_language_hint(value: str | Sequence[str] | None) -> str:
+    """Normalize comma-separated or list language hints into a clean string."""
+    return normalize_comma_list(value)
 
 
 async def validate_input(hass: HomeAssistant, data: dict[str, Any]) -> dict[str, Any]:
@@ -62,7 +77,11 @@ async def validate_input(hass: HomeAssistant, data: dict[str, Any]) -> dict[str,
     if CONF_LANGUAGE in data and isinstance(data[CONF_LANGUAGE], str):
         data[CONF_LANGUAGE] = data[CONF_LANGUAGE].strip() or DEFAULT_LANGUAGE
     if CONF_LANGUAGE_HINT in data:
-        data[CONF_LANGUAGE_HINT] = normalize_language_hint(data[CONF_LANGUAGE_HINT])
+        data[CONF_LANGUAGE_HINT] = normalize_comma_list(data[CONF_LANGUAGE_HINT])
+    if CONF_KEYTERM in data:
+        data[CONF_KEYTERM] = normalize_comma_list(data[CONF_KEYTERM])
+    if CONF_ENDPOINT in data and data[CONF_ENDPOINT] not in ENDPOINT_OPTIONS:
+        data[CONF_ENDPOINT] = DEFAULT_ENDPOINT
 
     # Return info to be stored in config entry
     return {"title": "Deepgram STT"}
@@ -115,10 +134,15 @@ class OptionsFlowHandler(config_entries.OptionsFlow):
     async def async_step_init(self, user_input: dict[str, Any] | None = None) -> FlowResult:
         """Manage Deepgram STT options."""
         if user_input is not None:
+            endpoint = user_input.get(CONF_ENDPOINT, DEFAULT_ENDPOINT)
+            if endpoint not in ENDPOINT_OPTIONS:
+                endpoint = DEFAULT_ENDPOINT
             cleaned = {
                 CONF_MODEL: user_input.get(CONF_MODEL, DEFAULT_MODEL).strip() or DEFAULT_MODEL,
                 CONF_LANGUAGE: user_input.get(CONF_LANGUAGE, DEFAULT_LANGUAGE).strip() or DEFAULT_LANGUAGE,
-                CONF_LANGUAGE_HINT: normalize_language_hint(user_input.get(CONF_LANGUAGE_HINT, "")),
+                CONF_LANGUAGE_HINT: normalize_comma_list(user_input.get(CONF_LANGUAGE_HINT, "")),
+                CONF_KEYTERM: normalize_comma_list(user_input.get(CONF_KEYTERM, "")),
+                CONF_ENDPOINT: endpoint,
             }
             return self.async_create_entry(title="", data=cleaned)
 
@@ -129,12 +153,22 @@ class OptionsFlowHandler(config_entries.OptionsFlow):
         current_language_hint = self.config_entry.options.get(
             CONF_LANGUAGE_HINT, self.config_entry.data.get(CONF_LANGUAGE_HINT, DEFAULT_LANGUAGE_HINT)
         )
+        current_keyterm = self.config_entry.options.get(
+            CONF_KEYTERM, self.config_entry.data.get(CONF_KEYTERM, DEFAULT_KEYTERM)
+        )
+        current_endpoint = self.config_entry.options.get(
+            CONF_ENDPOINT, self.config_entry.data.get(CONF_ENDPOINT, DEFAULT_ENDPOINT)
+        )
+        if current_endpoint not in ENDPOINT_OPTIONS:
+            current_endpoint = DEFAULT_ENDPOINT
 
         options_schema = vol.Schema(
             {
                 vol.Optional(CONF_MODEL, default=current_model): str,
                 vol.Optional(CONF_LANGUAGE, default=current_language): str,
                 vol.Optional(CONF_LANGUAGE_HINT, default=current_language_hint): str,
+                vol.Optional(CONF_KEYTERM, default=current_keyterm): str,
+                vol.Optional(CONF_ENDPOINT, default=current_endpoint): vol.In(ENDPOINT_OPTIONS),
             }
         )
 
