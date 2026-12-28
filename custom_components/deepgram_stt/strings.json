@@ -8,7 +8,8 @@
         "data": {
           "api_key": "API Key",
           "model": "Model",
-          "language": "Language"
+          "language": "Language",
+          "language_hint": "Language hints (comma-separated, e.g. pl, en; used when Language is 'multi')"
         }
       }
     },
@@ -18,6 +19,19 @@
     },
     "abort": {
       "already_configured": "Deepgram STT is already configured"
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Configure Deepgram STT Options",
+        "description": "Update Deepgram model, language, and multilingual language hints",
+        "data": {
+          "model": "Model",
+          "language": "Language",
+          "language_hint": "Language hints (comma-separated, e.g. pl, en; used when Language is 'multi')"
+        }
+      }
     }
   }
 }

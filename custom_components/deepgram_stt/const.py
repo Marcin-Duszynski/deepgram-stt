@@ -5,6 +5,7 @@ DOMAIN = "deepgram_stt"
 # API Configuration
 DEFAULT_MODEL = "nova-3"
 DEFAULT_LANGUAGE = "pl"
+DEFAULT_LANGUAGE_HINT = ""
 DEFAULT_ENCODING = "linear16"
 DEFAULT_SAMPLE_RATE = 16000
 
@@ -16,3 +17,4 @@ TRANSCRIPT_TIMEOUT = 5
 CONF_API_KEY = "api_key"
 CONF_MODEL = "model"
 CONF_LANGUAGE = "language"
+CONF_LANGUAGE_HINT = "language_hint"

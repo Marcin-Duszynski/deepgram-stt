@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Mapping, Sequence
 import contextlib
 import logging
+from typing import Any
 
 from deepgram import AsyncDeepgramClient
 from deepgram.core.events import EventType
-from deepgram.extensions.types.sockets import ListenV1ControlMessage
 
 from homeassistant.components.stt import (
     AudioBitRates,
@@ -28,9 +29,11 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from .const import (
     CONF_API_KEY,
     CONF_LANGUAGE,
+    CONF_LANGUAGE_HINT,
     CONF_MODEL,
     DEFAULT_ENCODING,
     DEFAULT_LANGUAGE,
+    DEFAULT_LANGUAGE_HINT,
     DEFAULT_MODEL,
     DEFAULT_SAMPLE_RATE,
     STREAM_DELAY,
@@ -38,6 +41,15 @@ from .const import (
 )
 
 _LOGGER = logging.getLogger(__name__)
+
+
+def parse_language_hints(value: str | Sequence[str] | None) -> list[str]:
+    """Parse language hints from a comma-separated string or sequence of strings."""
+    if not value:
+        return []
+    if isinstance(value, str):
+        return [item.strip() for item in value.split(",") if item.strip()]
+    return [str(item).strip() for item in value if str(item).strip()]
 
 
 async def async_setup_entry(
@@ -56,9 +68,15 @@ class DeepgramSTTEntity(SpeechToTextEntity):
         """Initialize Deepgram STT."""
         self._attr_name = "Deepgram STT"
         self._attr_unique_id = "deepgram_stt"
+        raw_options = getattr(config_entry, "options", None)
+        options: Mapping[str, Any] = raw_options if isinstance(raw_options, Mapping) else {}
         self._api_key = config_entry.data.get(CONF_API_KEY)
-        self._model = config_entry.data.get(CONF_MODEL, DEFAULT_MODEL)
-        self._language = config_entry.data.get(CONF_LANGUAGE, DEFAULT_LANGUAGE)
+        self._model = options.get(CONF_MODEL, config_entry.data.get(CONF_MODEL, DEFAULT_MODEL))
+        self._language = options.get(CONF_LANGUAGE, config_entry.data.get(CONF_LANGUAGE, DEFAULT_LANGUAGE))
+        raw_language_hint = options.get(
+            CONF_LANGUAGE_HINT, config_entry.data.get(CONF_LANGUAGE_HINT, DEFAULT_LANGUAGE_HINT)
+        )
+        self._language_hints = parse_language_hints(raw_language_hint)
         self.config_entry = config_entry
         self._attr_device_info = None  # No physical device for cloud API
 
@@ -76,6 +94,11 @@ class DeepgramSTTEntity(SpeechToTextEntity):
     def language(self) -> str:
         """Return configured language."""
         return self._language
+
+    @property
+    def language_hints(self) -> list[str]:
+        """Return configured multilingual language hints."""
+        return self._language_hints
 
     @property
     def supported_languages(self) -> list[str]:
@@ -117,58 +140,91 @@ class DeepgramSTTEntity(SpeechToTextEntity):
             # Configure Deepgram client
             client = AsyncDeepgramClient(api_key=self._api_key)
 
-            # Storage for transcript
-            transcript_parts = []
-            final_transcript = ""
-            is_final = False
+            # Storage for transcript across multiple speech segments
+            final_transcripts: list[str] = []
+            latest_interim = ""
             error_occurred = False
+            stream_closed_event = asyncio.Event()
             state_lock = asyncio.Lock()
 
             # Event handlers
             async def on_message(message, **kwargs):
-                nonlocal transcript_parts, final_transcript, is_final
+                nonlocal latest_interim, error_occurred
 
                 _LOGGER.debug("Received message from Deepgram: type=%s", type(message).__name__)
 
-                if not hasattr(message, "channel"):
-                    _LOGGER.warning("Message missing 'channel' attribute: %s", dir(message))
+                msg_type = getattr(message, "type", None)
+                if msg_type == "Metadata":
+                    _LOGGER.debug("Received Deepgram Metadata; stream finalization complete")
+                    stream_closed_event.set()
                     return
 
-                if not message.channel.alternatives:
-                    _LOGGER.warning("Message channel has no alternatives")
+                if msg_type == "Error":
+                    _LOGGER.error("Deepgram error message: %s", message)
+                    async with state_lock:
+                        error_occurred = True
+                    stream_closed_event.set()
                     return
 
-                sentence = message.channel.alternatives[0].transcript
+                channel = getattr(message, "channel", None)
+                alternatives = getattr(channel, "alternatives", None)
+                if not alternatives:
+                    _LOGGER.debug(
+                        "Ignoring non-transcript Deepgram message: type=%s",
+                        msg_type or type(message).__name__,
+                    )
+                    return
 
-                if len(sentence) > 0:
+                sentence = alternatives[0].transcript.strip()
+
+                if sentence:
                     async with state_lock:
                         if message.is_final:
-                            final_transcript = sentence
-                            is_final = True
-                            _LOGGER.debug("Final transcript: %s", sentence)
+                            final_transcripts.append(sentence)
+                            latest_interim = ""
+                            _LOGGER.debug("Final transcript segment: %s", sentence)
                         else:
-                            transcript_parts.append(sentence)
+                            latest_interim = sentence
                             _LOGGER.debug("Interim transcript: %s", sentence)
                 else:
                     _LOGGER.debug("Received empty transcript (silence detection)")
 
+            async def on_close(*args, **kwargs):
+                _LOGGER.debug("Deepgram connection closed")
+                stream_closed_event.set()
+
             async def on_error(error, **kwargs):
                 nonlocal error_occurred
                 _LOGGER.error("Deepgram error: %s", error)
-                error_occurred = True
+                async with state_lock:
+                    error_occurred = True
+                stream_closed_event.set()
+
+            # Build connection options
+            # Use v1 API - v2 doesn't support language parameter in Python SDK
+            connect_kwargs: dict[str, Any] = {
+                "model": self._model,
+                "language": self._language,
+                "encoding": DEFAULT_ENCODING,
+                "sample_rate": DEFAULT_SAMPLE_RATE,
+                "channels": 1,
+                "interim_results": True,
+            }
+            if self._language_hints:
+                if self._language == "multi":
+                    connect_kwargs["language_hint"] = self._language_hints
+                else:
+                    _LOGGER.debug(
+                        "Ignoring language_hint=%s because language=%s (only used when language='multi')",
+                        self._language_hints,
+                        self._language,
+                    )
 
             # Connect to Deepgram with async context manager
-            # Use v1 API - v2 doesn't support language parameter in Python SDK
-            async with client.listen.v1.connect(
-                model=self._model,
-                language=self._language,
-                encoding=DEFAULT_ENCODING,
-                sample_rate=DEFAULT_SAMPLE_RATE,
-                channels=1,
-                interim_results=True,
-            ) as dg_connection:
+            async with client.listen.v1.connect(**connect_kwargs) as dg_connection:
                 # Register event handlers
                 dg_connection.on(EventType.MESSAGE, on_message)
+                dg_connection.on(EventType.CLOSE, on_close)
                 dg_connection.on(EventType.ERROR, on_error)
 
                 # Start listening for messages in background
@@ -188,20 +244,15 @@ class DeepgramSTTEntity(SpeechToTextEntity):
 
                     _LOGGER.debug("Audio streaming complete: %d chunks, %d bytes total", chunk_count, total_bytes)
 
-                    # Send close stream signal to finalize transcription
-                    await dg_connection.send_control(ListenV1ControlMessage(type="CloseStream"))
+                    # Send close stream signal to finalize all remaining speech segments
+                    await dg_connection.send_close_stream()
                     _LOGGER.debug("Sent CloseStream signal to Deepgram")
 
-                    # Wait for final transcript (with timeout)
-                    start_time = asyncio.get_event_loop().time()
-                    while True:
-                        async with state_lock:
-                            if is_final or error_occurred:
-                                break
-                        if asyncio.get_event_loop().time() - start_time > TRANSCRIPT_TIMEOUT:
-                            _LOGGER.warning("Timeout waiting for final transcript")
-                            break
-                        await asyncio.sleep(0.1)
+                    # Wait for Deepgram to flush all final segments and send Metadata/CLOSE (or error)
+                    try:
+                        await asyncio.wait_for(stream_closed_event.wait(), timeout=TRANSCRIPT_TIMEOUT)
+                    except TimeoutError:
+                        _LOGGER.warning("Timeout waiting for Deepgram finalization")
 
                 except Exception as e:  # noqa: BLE001
                     _LOGGER.error("Error streaming audio: %s", e)
@@ -218,7 +269,10 @@ class DeepgramSTTEntity(SpeechToTextEntity):
                 if error_occurred:
                     return SpeechResult("", SpeechResultState.ERROR)
 
-                result_text = final_transcript if final_transcript else " ".join(transcript_parts)
+                parts = list(final_transcripts)
+                if latest_interim:
+                    parts.append(latest_interim)
+                result_text = " ".join(parts)
 
             if not result_text:
                 _LOGGER.warning("No transcript received")

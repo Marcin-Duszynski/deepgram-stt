@@ -2,14 +2,15 @@
   "domain": "deepgram_stt",
   "name": "Deepgram Speech-to-Text",
   "codeowners": [
+    "@Marcin-Duszynski",
     "@Automaat"
   ],
   "config_flow": true,
-  "documentation": "https://github.com/Automaat/deepgram-stt",
+  "documentation": "https://github.com/Marcin-Duszynski/deepgram-stt",
   "iot_class": "cloud_push",
-  "issue_tracker": "https://github.com/Automaat/deepgram-stt/issues",
+  "issue_tracker": "https://github.com/Marcin-Duszynski/deepgram-stt/issues",
   "requirements": [
     "deepgram-sdk==7.24.0"
   ],
-  "version": "0.3.0"
+  "version": "0.4.0"
 }

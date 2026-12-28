@@ -1,16 +1,17 @@
 # Deepgram Speech-to-Text for Home Assistant
 
 [![HACS Custom](https://img.shields.io/badge/HACS-Custom-orange.svg)](https://github.com/hacs/integration)
-[![GitHub Release](https://img.shields.io/github/release/Automaat/deepgram-stt.svg)](https://github.com/Automaat/deepgram-stt/releases)
+[![GitHub Release](https://img.shields.io/github/release/Marcin-Duszynski/deepgram-stt.svg)](https://github.com/Marcin-Duszynski/deepgram-stt/releases)
 [![License](https://img.shields.io/github/license/Automaat/deepgram-stt.svg)](LICENSE)
 
 Cloud-based speech-to-text integration for Home Assistant using the Deepgram API.
 
 ## Features
 
-- **Multi-language support**: Polish, English, German, Spanish, French, Italian, Dutch, Portuguese
-- **Fast and accurate**: Powered by Deepgram's Nova-3 model
-- **Easy configuration**: Simple UI-based setup via Home Assistant config flow
+- **Multi-language & code-switching support**: Single languages (`pl`, `en`, `de`, `es`, `fr`, `it`, `nl`, `pt`) or `multi` with optional Nova-3 `language_hint` biasing (e.g., `pl, en`)
+- **Multi-segment utterances**: Properly accumulates all final transcript segments across mid-sentence pauses until `CloseStream` finalization
+- **Fast and accurate**: Powered by Deepgram's Nova-3 streaming WebSocket API
+- **Easy configuration**: UI-based config flow and options flow (reconfigure model, language, and hints without re-adding)
 - **Voice assistant ready**: Works seamlessly with Home Assistant voice assistants
 
 ## Installation
@@ -21,7 +22,7 @@ Cloud-based speech-to-text integration for Home Assistant using the Deepgram API
 2. Go to **Integrations**
 3. Click the three dots in the top right corner
 4. Select **Custom repositories**
-5. Add repository URL: `https://github.com/Automaat/deepgram-stt`
+5. Add repository URL: `https://github.com/Marcin-Duszynski/deepgram-stt`
 6. Category: **Integration**
 7. Click **Add**
 8. Search for "Deepgram Speech-to-Text"
@@ -30,7 +31,7 @@ Cloud-based speech-to-text integration for Home Assistant using the Deepgram API
 
 ### Manual Installation
 
-1. Download the latest release from [GitHub Releases](https://github.com/Automaat/deepgram-stt/releases)
+1. Download the latest release from [GitHub Releases](https://github.com/Marcin-Duszynski/deepgram-stt/releases)
 2. Extract the `custom_components/deepgram_stt` directory
 3. Copy to your Home Assistant `custom_components` directory
 4. Restart Home Assistant
@@ -56,8 +57,9 @@ Get a free API key from [Deepgram Console](https://console.deepgram.com/):
 2. **Configure:**
    - **API Key**: Paste your Deepgram API key
    - **Model** (optional): Default is `nova-3` (recommended)
-   - **Language** (optional): Default is `pl` (Polish)
-     - Supported: `pl`, `en`, `de`, `es`, `fr`, `it`, `nl`, `pt`
+   - **Language** (optional): Default is `pl` (Polish), or `multi` for real-time multilingual code-switching
+     - Supported single languages: `pl`, `en`, `de`, `es`, `fr`, `it`, `nl`, `pt`
+   - **Language hints** (optional): Comma-separated BCP-47 codes (e.g. `pl, en`) to bias Nova-3 language detection when **Language** is set to `multi`
 
 3. **Verify:**
    - Integration should appear in **Devices & Services**

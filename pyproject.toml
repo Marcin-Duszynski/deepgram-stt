@@ -51,8 +51,8 @@ markers = [
 filterwarnings = [
     # Treat warnings as errors to catch issues early
     "error",
-    # Ignore specific warnings from third-party libraries as needed
-    # "ignore:.*custom_components.* is using deprecated.*:DeprecationWarning",
+    # Ignore deprecation warnings emitted internally by deepgram-sdk importing legacy websockets APIs
+    "ignore:websockets\\..* is deprecated:DeprecationWarning",
 ]
 
 [tool.coverage.run]

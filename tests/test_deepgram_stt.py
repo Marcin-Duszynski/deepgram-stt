@@ -3,15 +3,28 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from deepgram import AsyncDeepgramClient
 from deepgram.core.events import EventType
+from deepgram.listen.v1.socket_client import AsyncV1SocketClient
 import pytest
 
-from custom_components.deepgram_stt.config_flow import ConfigFlow
-from custom_components.deepgram_stt.const import CONF_LANGUAGE, CONF_MODEL, DEFAULT_LANGUAGE, DEFAULT_MODEL
-from custom_components.deepgram_stt.stt import DeepgramSTTEntity, async_setup_entry as async_setup_platform_entry
+from custom_components.deepgram_stt.config_flow import ConfigFlow, OptionsFlowHandler, normalize_language_hint
+from custom_components.deepgram_stt.const import (
+    CONF_LANGUAGE,
+    CONF_LANGUAGE_HINT,
+    CONF_MODEL,
+    DEFAULT_LANGUAGE,
+    DEFAULT_MODEL,
+)
+from custom_components.deepgram_stt.stt import (
+    DeepgramSTTEntity,
+    async_setup_entry as async_setup_platform_entry,
+    parse_language_hints,
+)
 from homeassistant.components.stt import (
     AudioBitRates,
     AudioChannels,
@@ -34,6 +47,7 @@ def mock_config_entry():
             CONF_MODEL: DEFAULT_MODEL,
             CONF_LANGUAGE: DEFAULT_LANGUAGE,
         },
+        options={},
         unique_id="deepgram_stt",
     )
 
@@ -272,7 +286,7 @@ class TestDeepgramSTTIntegrationSetup:
     @pytest.mark.asyncio
     async def test_platform_setup_entry(self, mock_hass, mock_config_entry):
         """Test STT platform setup from config entry."""
-        mock_add_entities = AsyncMock()
+        mock_add_entities = MagicMock()
 
         await async_setup_platform_entry(mock_hass, mock_config_entry, mock_add_entities)
 
@@ -377,6 +391,266 @@ class TestDeepgramSDKCompatibility:
         # Create real client (no API call, just object creation)
         client = AsyncDeepgramClient(api_key="test_key_for_compatibility_check")
 
-        # Verify listen.v1 exists
+        # Verify listen.v1 exists, supports language_hint, and AsyncV1SocketClient has send_close_stream
         assert hasattr(client, "listen")
         assert hasattr(client.listen, "v1")
+        connect_params = inspect.signature(client.listen.v1.connect).parameters
+        assert "language_hint" in connect_params
+        assert hasattr(AsyncV1SocketClient, "send_close_stream")
+
+
+def _make_transcript_message(transcript: str, *, is_final: bool) -> SimpleNamespace:
+    """Build a mock Deepgram transcript message."""
+    return SimpleNamespace(
+        type="Results",
+        is_final=is_final,
+        channel=SimpleNamespace(alternatives=[SimpleNamespace(transcript=transcript)]),
+    )
+
+
+def _make_mock_deepgram_client(on_close_stream=None):
+    """Build a mock AsyncDeepgramClient capturing handlers and connect kwargs."""
+    registered_handlers = {}
+    mock_connection = AsyncMock()
+    mock_connection.send_media = AsyncMock()
+    mock_connection.start_listening = AsyncMock()
+    mock_connection.__aenter__ = AsyncMock(return_value=mock_connection)
+    mock_connection.__aexit__ = AsyncMock(return_value=None)
+
+    def capture_handler(event, handler):
+        registered_handlers[event] = handler
+
+    mock_connection.on = MagicMock(side_effect=capture_handler)
+
+    async def handle_send_close_stream(msg=None):
+        if on_close_stream is not None:
+            await on_close_stream(registered_handlers, msg)
+
+    mock_connection.send_close_stream = AsyncMock(side_effect=handle_send_close_stream)
+
+    mock_v1 = MagicMock()
+    mock_v1.connect = MagicMock(return_value=mock_connection)
+
+    mock_listen = MagicMock()
+    mock_listen.v1 = mock_v1
+
+    mock_client = AsyncMock()
+    mock_client.listen = mock_listen
+
+    return mock_client, mock_v1, registered_handlers
+
+
+class TestDeepgramSTTImprovements:
+    """Tests for language_hint support, options flow, and multi-segment transcript accumulation."""
+
+    def test_parse_and_normalize_language_hints(self):
+        """Test parsing and normalizing language hint inputs."""
+        assert parse_language_hints("") == []
+        assert parse_language_hints(None) == []
+        assert parse_language_hints(" pl , en , ") == ["pl", "en"]
+        assert parse_language_hints(["pl", " en "]) == ["pl", "en"]
+        assert normalize_language_hint(" pl ,en ") == "pl, en"
+        assert normalize_language_hint(["pl", "en"]) == "pl, en"
+
+    def test_entity_reads_options_overrides(self):
+        """Test entity prefers config_entry.options over config_entry.data."""
+        entry = MagicMock(
+            data={
+                CONF_API_KEY: "test_api_key_12345",
+                CONF_MODEL: "nova-3",
+                CONF_LANGUAGE: "pl",
+                CONF_LANGUAGE_HINT: "",
+            },
+            options={
+                CONF_LANGUAGE: "multi",
+                CONF_LANGUAGE_HINT: "pl, en",
+            },
+        )
+        entity = DeepgramSTTEntity(entry)
+        assert entity.language == "multi"
+        assert entity.language_hints == ["pl", "en"]
+
+    @pytest.mark.asyncio
+    async def test_config_flow_normalizes_language_hint(self, mock_hass):
+        """Test config flow stores normalized language_hint."""
+        flow = ConfigFlow()
+        flow.hass = mock_hass
+
+        with patch.object(flow, "async_set_unique_id"), patch.object(flow, "_abort_if_unique_id_configured"):
+            result = await flow.async_step_user(
+                {
+                    CONF_API_KEY: "valid_api_key_123",
+                    CONF_MODEL: "nova-3",
+                    CONF_LANGUAGE: "multi",
+                    CONF_LANGUAGE_HINT: " pl , en ",
+                }
+            )
+
+        assert result["type"] == "create_entry"
+        assert result["data"][CONF_LANGUAGE] == "multi"
+        assert result["data"][CONF_LANGUAGE_HINT] == "pl, en"
+
+    @pytest.mark.asyncio
+    async def test_options_flow_updates_settings(self, mock_config_entry):
+        """Test options flow updates model, language, and language_hint."""
+        flow = OptionsFlowHandler()
+        with patch.object(OptionsFlowHandler, "config_entry", new=mock_config_entry, create=True):
+            form = await flow.async_step_init()
+            assert form["type"] == "form"
+            assert form["step_id"] == "init"
+
+            result = await flow.async_step_init(
+                {
+                    CONF_MODEL: "nova-3",
+                    CONF_LANGUAGE: "multi",
+                    CONF_LANGUAGE_HINT: "pl, en",
+                }
+            )
+
+        assert result["type"] == "create_entry"
+        assert result["data"] == {
+            CONF_MODEL: "nova-3",
+            CONF_LANGUAGE: "multi",
+            CONF_LANGUAGE_HINT: "pl, en",
+        }
+
+    @pytest.mark.asyncio
+    async def test_language_hint_passed_only_for_multi(self):
+        """Test language_hint is sent to Deepgram only when language is 'multi'."""
+        metadata = SpeechMetadata(
+            language="pl",
+            format=AudioFormats.WAV,
+            codec=AudioCodecs.PCM,
+            bit_rate=AudioBitRates.BITRATE_16,
+            sample_rate=AudioSampleRates.SAMPLERATE_16000,
+            channel=AudioChannels.CHANNEL_MONO,
+        )
+
+        async def send_final_and_metadata(handlers, _msg):
+            await handlers["MESSAGE"](_make_transcript_message("test", is_final=True))
+            await handlers["MESSAGE"](SimpleNamespace(type="Metadata"))
+
+        async def audio_stream():
+            yield b"chunk"
+
+        # Case 1: language='multi' + hints -> language_hint passed as list
+        entry_multi = MagicMock(
+            data={
+                CONF_API_KEY: "test_api_key_12345",
+                CONF_MODEL: "nova-3",
+                CONF_LANGUAGE: "multi",
+                CONF_LANGUAGE_HINT: "pl, en",
+            },
+            options={},
+        )
+        client_multi, v1_multi, _ = _make_mock_deepgram_client(send_final_and_metadata)
+
+        with (
+            patch("custom_components.deepgram_stt.stt.AsyncDeepgramClient", return_value=client_multi),
+            patch("custom_components.deepgram_stt.stt.EventType") as mock_event_type,
+        ):
+            mock_event_type.MESSAGE = "MESSAGE"
+            mock_event_type.CLOSE = "CLOSE"
+            mock_event_type.ERROR = "ERROR"
+            res = await DeepgramSTTEntity(entry_multi).async_process_audio_stream(metadata, audio_stream())
+
+        assert res.result == SpeechResultState.SUCCESS
+        assert v1_multi.connect.call_args.kwargs["language"] == "multi"
+        assert v1_multi.connect.call_args.kwargs["language_hint"] == ["pl", "en"]
+
+        # Case 2: language='pl' + hints -> language_hint omitted
+        entry_single = MagicMock(
+            data={
+                CONF_API_KEY: "test_api_key_12345",
+                CONF_MODEL: "nova-3",
+                CONF_LANGUAGE: "pl",
+                CONF_LANGUAGE_HINT: "pl, en",
+            },
+            options={},
+        )
+        client_single, v1_single, _ = _make_mock_deepgram_client(send_final_and_metadata)
+
+        with (
+            patch("custom_components.deepgram_stt.stt.AsyncDeepgramClient", return_value=client_single),
+            patch("custom_components.deepgram_stt.stt.EventType") as mock_event_type,
+        ):
+            mock_event_type.MESSAGE = "MESSAGE"
+            mock_event_type.CLOSE = "CLOSE"
+            mock_event_type.ERROR = "ERROR"
+            res = await DeepgramSTTEntity(entry_single).async_process_audio_stream(metadata, audio_stream())
+
+        assert res.result == SpeechResultState.SUCCESS
+        assert v1_single.connect.call_args.kwargs["language"] == "pl"
+        assert "language_hint" not in v1_single.connect.call_args.kwargs
+
+    @pytest.mark.asyncio
+    async def test_multi_segment_transcript_accumulation(self, mock_config_entry):
+        """Test multiple is_final segments across pauses are concatenated, not overwritten."""
+        metadata = SpeechMetadata(
+            language="pl",
+            format=AudioFormats.WAV,
+            codec=AudioCodecs.PCM,
+            bit_rate=AudioBitRates.BITRATE_16,
+            sample_rate=AudioSampleRates.SAMPLERATE_16000,
+            channel=AudioChannels.CHANNEL_MONO,
+        )
+
+        async def emit_multi_segment(handlers, _msg):
+            await handlers["MESSAGE"](_make_transcript_message("Dodaj", is_final=False))
+            await handlers["MESSAGE"](_make_transcript_message("Dodaj mleko", is_final=True))
+            await handlers["MESSAGE"](_make_transcript_message("i peanut", is_final=False))
+            await handlers["MESSAGE"](_make_transcript_message("i peanut butter do listy zakupów", is_final=True))
+            await handlers["MESSAGE"](SimpleNamespace(type="Metadata"))
+
+        async def audio_stream():
+            yield b"chunk_1"
+            yield b"chunk_2"
+
+        mock_client, _, _ = _make_mock_deepgram_client(emit_multi_segment)
+
+        with (
+            patch("custom_components.deepgram_stt.stt.AsyncDeepgramClient", return_value=mock_client),
+            patch("custom_components.deepgram_stt.stt.EventType") as mock_event_type,
+        ):
+            mock_event_type.MESSAGE = "MESSAGE"
+            mock_event_type.CLOSE = "CLOSE"
+            mock_event_type.ERROR = "ERROR"
+            result = await DeepgramSTTEntity(mock_config_entry).async_process_audio_stream(metadata, audio_stream())
+
+        assert result.result == SpeechResultState.SUCCESS
+        assert result.text == "Dodaj mleko i peanut butter do listy zakupów"
+
+    @pytest.mark.asyncio
+    async def test_final_plus_uncommitted_interim_on_close(self, mock_config_entry):
+        """Test latest interim is appended cleanly without duplicating earlier interims."""
+        metadata = SpeechMetadata(
+            language="pl",
+            format=AudioFormats.WAV,
+            codec=AudioCodecs.PCM,
+            bit_rate=AudioBitRates.BITRATE_16,
+            sample_rate=AudioSampleRates.SAMPLERATE_16000,
+            channel=AudioChannels.CHANNEL_MONO,
+        )
+
+        async def emit_final_and_interim(handlers, _msg):
+            await handlers["MESSAGE"](_make_transcript_message("Dodaj mleko", is_final=True))
+            await handlers["MESSAGE"](_make_transcript_message("i", is_final=False))
+            await handlers["MESSAGE"](_make_transcript_message("i masło", is_final=False))
+            await handlers["CLOSE"](None)
+
+        async def audio_stream():
+            yield b"chunk_1"
+
+        mock_client, _, _ = _make_mock_deepgram_client(emit_final_and_interim)
+
+        with (
+            patch("custom_components.deepgram_stt.stt.AsyncDeepgramClient", return_value=mock_client),
+            patch("custom_components.deepgram_stt.stt.EventType") as mock_event_type,
+        ):
+            mock_event_type.MESSAGE = "MESSAGE"
+            mock_event_type.CLOSE = "CLOSE"
+            mock_event_type.ERROR = "ERROR"
+            result = await DeepgramSTTEntity(mock_config_entry).async_process_audio_stream(metadata, audio_stream())
+
+        assert result.result == SpeechResultState.SUCCESS
+        assert result.text == "Dodaj mleko i masło"
