@@ -39,12 +39,14 @@ from .const import (
     CONF_LANGUAGE,
     CONF_LANGUAGE_HINT,
     CONF_MODEL,
+    CONF_REPLACE,
     DEFAULT_ENCODING,
     DEFAULT_ENDPOINT,
     DEFAULT_KEYTERM,
     DEFAULT_LANGUAGE,
     DEFAULT_LANGUAGE_HINT,
     DEFAULT_MODEL,
+    DEFAULT_REPLACE,
     DEFAULT_SAMPLE_RATE,
     ENDPOINT_EU,
     TRANSCRIPT_TIMEOUT,
@@ -170,6 +172,8 @@ class DeepgramSTTEntity(SpeechToTextEntity):
         self._language_hints = parse_comma_list(raw_language_hint)
         raw_keyterm = options.get(CONF_KEYTERM, config_entry.data.get(CONF_KEYTERM, DEFAULT_KEYTERM))
         self._keyterms = parse_comma_list(raw_keyterm)
+        raw_replace = options.get(CONF_REPLACE, config_entry.data.get(CONF_REPLACE, DEFAULT_REPLACE))
+        self._replacements = parse_comma_list(raw_replace)
         self._endpoint = options.get(CONF_ENDPOINT, config_entry.data.get(CONF_ENDPOINT, DEFAULT_ENDPOINT))
         self.config_entry = config_entry
         self._attr_device_info = None  # No physical device for cloud API
@@ -198,6 +202,11 @@ class DeepgramSTTEntity(SpeechToTextEntity):
     def keyterms(self) -> list[str]:
         """Return configured Nova-3 keyterms."""
         return self._keyterms
+
+    @property
+    def replacements(self) -> list[str]:
+        """Return configured Deepgram find & replace rules."""
+        return self._replacements
 
     @property
     def endpoint(self) -> str:
@@ -335,6 +344,8 @@ class DeepgramSTTEntity(SpeechToTextEntity):
                 )
             if self._keyterms:
                 connect_kwargs["keyterm"] = self._keyterms
+            if self._replacements:
+                connect_kwargs["replace"] = self._replacements
 
             # Connect to Deepgram with async context manager
             connect_started = time.monotonic()

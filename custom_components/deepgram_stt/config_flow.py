@@ -20,11 +20,13 @@ from .const import (
     CONF_LANGUAGE,
     CONF_LANGUAGE_HINT,
     CONF_MODEL,
+    CONF_REPLACE,
     DEFAULT_ENDPOINT,
     DEFAULT_KEYTERM,
     DEFAULT_LANGUAGE,
     DEFAULT_LANGUAGE_HINT,
     DEFAULT_MODEL,
+    DEFAULT_REPLACE,
     DOMAIN,
     ENDPOINT_EU,
     ENDPOINT_GLOBAL,
@@ -41,6 +43,7 @@ STEP_USER_DATA_SCHEMA = vol.Schema(
         vol.Optional(CONF_LANGUAGE, default=DEFAULT_LANGUAGE): str,
         vol.Optional(CONF_LANGUAGE_HINT, default=DEFAULT_LANGUAGE_HINT): str,
         vol.Optional(CONF_KEYTERM, default=DEFAULT_KEYTERM): str,
+        vol.Optional(CONF_REPLACE, default=DEFAULT_REPLACE): str,
         vol.Optional(CONF_ENDPOINT, default=DEFAULT_ENDPOINT): vol.In(ENDPOINT_OPTIONS),
     }
 )
@@ -80,6 +83,8 @@ async def validate_input(hass: HomeAssistant, data: dict[str, Any]) -> dict[str,
         data[CONF_LANGUAGE_HINT] = normalize_comma_list(data[CONF_LANGUAGE_HINT])
     if CONF_KEYTERM in data:
         data[CONF_KEYTERM] = normalize_comma_list(data[CONF_KEYTERM])
+    if CONF_REPLACE in data:
+        data[CONF_REPLACE] = normalize_comma_list(data[CONF_REPLACE])
     if CONF_ENDPOINT in data and data[CONF_ENDPOINT] not in ENDPOINT_OPTIONS:
         data[CONF_ENDPOINT] = DEFAULT_ENDPOINT
 
@@ -142,6 +147,7 @@ class OptionsFlowHandler(config_entries.OptionsFlow):
                 CONF_LANGUAGE: user_input.get(CONF_LANGUAGE, DEFAULT_LANGUAGE).strip() or DEFAULT_LANGUAGE,
                 CONF_LANGUAGE_HINT: normalize_comma_list(user_input.get(CONF_LANGUAGE_HINT, "")),
                 CONF_KEYTERM: normalize_comma_list(user_input.get(CONF_KEYTERM, "")),
+                CONF_REPLACE: normalize_comma_list(user_input.get(CONF_REPLACE, "")),
                 CONF_ENDPOINT: endpoint,
             }
             return self.async_create_entry(title="", data=cleaned)
@@ -156,6 +162,9 @@ class OptionsFlowHandler(config_entries.OptionsFlow):
         current_keyterm = self.config_entry.options.get(
             CONF_KEYTERM, self.config_entry.data.get(CONF_KEYTERM, DEFAULT_KEYTERM)
         )
+        current_replace = self.config_entry.options.get(
+            CONF_REPLACE, self.config_entry.data.get(CONF_REPLACE, DEFAULT_REPLACE)
+        )
         current_endpoint = self.config_entry.options.get(
             CONF_ENDPOINT, self.config_entry.data.get(CONF_ENDPOINT, DEFAULT_ENDPOINT)
         )
@@ -168,6 +177,7 @@ class OptionsFlowHandler(config_entries.OptionsFlow):
                 vol.Optional(CONF_LANGUAGE, default=current_language): str,
                 vol.Optional(CONF_LANGUAGE_HINT, default=current_language_hint): str,
                 vol.Optional(CONF_KEYTERM, default=current_keyterm): str,
+                vol.Optional(CONF_REPLACE, default=current_replace): str,
                 vol.Optional(CONF_ENDPOINT, default=current_endpoint): vol.In(ENDPOINT_OPTIONS),
             }
         )

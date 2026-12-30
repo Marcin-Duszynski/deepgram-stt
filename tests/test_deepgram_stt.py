@@ -19,6 +19,7 @@ from custom_components.deepgram_stt.const import (
     CONF_LANGUAGE,
     CONF_LANGUAGE_HINT,
     CONF_MODEL,
+    CONF_REPLACE,
     DEFAULT_ENDPOINT,
     DEFAULT_LANGUAGE,
     DEFAULT_MODEL,
@@ -408,6 +409,8 @@ class TestDeepgramSDKCompatibility:
         assert hasattr(client.listen, "v1")
         connect_params = inspect.signature(client.listen.v1.connect).parameters
         assert "language_hint" in connect_params
+        assert "keyterm" in connect_params
+        assert "replace" in connect_params
         assert hasattr(AsyncV1SocketClient, "send_close_stream")
 
 
@@ -517,6 +520,7 @@ class TestDeepgramSTTImprovements:
                     CONF_LANGUAGE: "multi",
                     CONF_LANGUAGE_HINT: "pl, en",
                     CONF_KEYTERM: " YouTube Music , peanut butter ",
+                    CONF_REPLACE: " jutub:YouTube , ju tub:YouTube ",
                     CONF_ENDPOINT: ENDPOINT_EU,
                 }
             )
@@ -527,6 +531,7 @@ class TestDeepgramSTTImprovements:
             CONF_LANGUAGE: "multi",
             CONF_LANGUAGE_HINT: "pl, en",
             CONF_KEYTERM: "YouTube Music, peanut butter",
+            CONF_REPLACE: "jutub:YouTube, ju tub:YouTube",
             CONF_ENDPOINT: ENDPOINT_EU,
         }
 
@@ -727,3 +732,53 @@ class TestDeepgramSTTImprovements:
 
         assert res.result == SpeechResultState.SUCCESS
         assert mock_v1.connect.call_args.kwargs["keyterm"] == ["włącz", "wyłącz", "YouTube Music", "peanut butter"]
+        assert "replace" not in mock_v1.connect.call_args.kwargs
+
+    @pytest.mark.asyncio
+    async def test_replace_passed_to_connect(self):
+        """Test configured Find & Replace rules are passed to Deepgram connect."""
+        metadata = SpeechMetadata(
+            language="pl",
+            format=AudioFormats.WAV,
+            codec=AudioCodecs.PCM,
+            bit_rate=AudioBitRates.BITRATE_16,
+            sample_rate=AudioSampleRates.SAMPLERATE_16000,
+            channel=AudioChannels.CHANNEL_MONO,
+        )
+
+        async def send_final(handlers, _msg):
+            await handlers["MESSAGE"](_make_transcript_message("włącz YouTube", is_final=True))
+            await handlers["MESSAGE"](SimpleNamespace(type="Metadata"))
+
+        async def audio_stream():
+            yield b"chunk"
+
+        entry = MagicMock(
+            data={
+                CONF_API_KEY: "test_api_key_12345",
+                CONF_MODEL: "nova-3",
+                CONF_LANGUAGE: "pl",
+            },
+            options={
+                CONF_REPLACE: " jutub:YouTube , ju tub:YouTube , jutub mjuzik:YouTube Music ",
+            },
+        )
+        mock_client, mock_v1, _ = _make_mock_deepgram_client(send_final)
+
+        with (
+            patch("custom_components.deepgram_stt.stt.AsyncDeepgramClient", return_value=mock_client),
+            patch("custom_components.deepgram_stt.stt.EventType") as mock_event_type,
+        ):
+            mock_event_type.MESSAGE = "MESSAGE"
+            mock_event_type.CLOSE = "CLOSE"
+            mock_event_type.ERROR = "ERROR"
+            entity = DeepgramSTTEntity(entry)
+            assert entity.replacements == ["jutub:YouTube", "ju tub:YouTube", "jutub mjuzik:YouTube Music"]
+            res = await entity.async_process_audio_stream(metadata, audio_stream())
+
+        assert res.result == SpeechResultState.SUCCESS
+        assert mock_v1.connect.call_args.kwargs["replace"] == [
+            "jutub:YouTube",
+            "ju tub:YouTube",
+            "jutub mjuzik:YouTube Music",
+        ]

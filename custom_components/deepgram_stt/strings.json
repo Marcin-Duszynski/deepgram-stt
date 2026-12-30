@@ -11,6 +11,7 @@
           "language": "Language",
           "language_hint": "Language hints (comma-separated, e.g. pl, en; used when Language is 'multi')",
           "keyterm": "Keyterms (comma-separated words/phrases to boost on Nova-3)",
+          "replace": "Find & Replace (comma-separated find:Replacement pairs, e.g. jutub:YouTube)",
           "endpoint": "API Endpoint (global or eu)"
         }
       }
@@ -27,12 +28,13 @@
     "step": {
       "init": {
         "title": "Configure Deepgram STT Options",
-        "description": "Update Deepgram model, language, keyterms, and regional endpoint",
+        "description": "Update Deepgram model, language, keyterms, find & replace, and regional endpoint",
         "data": {
           "model": "Model",
           "language": "Language",
           "language_hint": "Language hints (comma-separated, e.g. pl, en; used when Language is 'multi')",
           "keyterm": "Keyterms (comma-separated words/phrases to boost on Nova-3)",
+          "replace": "Find & Replace (comma-separated find:Replacement pairs, e.g. jutub:YouTube)",
           "endpoint": "API Endpoint (global or eu)"
         }
       }
